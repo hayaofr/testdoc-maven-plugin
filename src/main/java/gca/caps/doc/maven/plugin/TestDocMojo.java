@@ -4,10 +4,7 @@ import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
-import com.github.javaparser.ast.expr.Expression;
-import com.github.javaparser.ast.expr.MemberValuePair;
-import com.github.javaparser.ast.expr.MethodCallExpr;
-import com.github.javaparser.ast.expr.NormalAnnotationExpr;
+import com.github.javaparser.ast.expr.*;
 import com.github.javaparser.ast.nodeTypes.NodeWithAnnotations;
 import org.apache.maven.model.Model;
 import org.apache.maven.plugin.AbstractMojo;
@@ -17,15 +14,22 @@ import org.apache.maven.plugins.annotations.Parameter;
 import org.apache.maven.project.MavenProject;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.stream.Stream;
 
-@Mojo(name = "generate-doc", aggregator = true)
+@Mojo(name = "generate-testdoc", aggregator = true)
 public class TestDocMojo extends AbstractMojo {
 
+    public static final String DISPLAY_NAME = "DisplayName";
+    public static final String VALUE = "value";
+    public static final String PARAMETERIZED_TEST = "ParameterizedTest";
+    public static final String TEST_WITH_0 = "Test with {0}";
     @Parameter(property = "outputDirectory", defaultValue = "${project.build.directory}/test-docs")
     private File outputDirectory;
 
@@ -38,7 +42,7 @@ public class TestDocMojo extends AbstractMojo {
 
     @Override
     public void execute() throws MojoExecutionException {
-            execute(project.getBasedir(), project.getModel());
+        execute(project.getBasedir(), project.getModel());
     }
 
     protected void execute(File baseDir, Model model) throws MojoExecutionException {
@@ -77,7 +81,7 @@ public class TestDocMojo extends AbstractMojo {
         }
     }
 
-    private void processModule(File moduleDir, File moduleOutput, String moduleName, TestType testType) throws Exception {
+    private void processModule(File moduleDir, File moduleOutput, String moduleName, TestType testType) throws IOException {
         Path testSrc = moduleDir.toPath().resolve(testType.getDirectory());
         if (!Files.exists(testSrc)) return;
 
@@ -86,54 +90,55 @@ public class TestDocMojo extends AbstractMojo {
 
         StringBuilder moduleIndex = new StringBuilder("# " + moduleName + "\n\n");
 
-        Files.walk(testSrc)
-                .filter(path -> path.toString().endsWith(testType.getExtension()))
-                .forEach(file -> {
-                    try {
-                        String markdownName = file.getFileName().toString().replace(".java", ".md");
-                        Path outputFile = moduleOutput.toPath().resolve(markdownName);
+        try (Stream<Path> pathStream = Files.walk(testSrc)) {
+            pathStream.filter(path -> path.toString().endsWith(testType.getExtension()))
+                    .forEach(file -> {
+                        try {
+                            String markdownName = file.getFileName().toString().replace(".java", ".md");
+                            Path outputFile = moduleOutput.toPath().resolve(markdownName);
 
-                        StringBuilder md = new StringBuilder();
-                        CompilationUnit cu = StaticJavaParser.parse(file);
-                        cu.findAll(ClassOrInterfaceDeclaration.class).stream()
-                                .filter(c -> !c.isNestedType())
-                                .findFirst()
-                                .ifPresent(c -> processTestClass(c, md, 1, cu));
+                            StringBuilder md = new StringBuilder();
+                            CompilationUnit cu = StaticJavaParser.parse(file);
+                            cu.findAll(ClassOrInterfaceDeclaration.class).stream()
+                                    .filter(c -> !c.isNestedType())
+                                    .findFirst()
+                                    .ifPresent(c -> processTestClass(c, md, 1, cu));
 
-                        Files.writeString(outputFile, md.toString());
+                            Files.writeString(outputFile, md.toString());
 
-                        String displayName = cu.findFirst(ClassOrInterfaceDeclaration.class)
-                                .flatMap(c -> c.getAnnotationByName("DisplayName"))
-                                .flatMap(a -> {
-                                    if (a.isSingleMemberAnnotationExpr()) {
-                                        return Optional.of(stripQuotes(a.asSingleMemberAnnotationExpr().getMemberValue().toString()));
-                                    } else if (a.isNormalAnnotationExpr()) {
-                                        return a.asNormalAnnotationExpr().getPairs().stream()
-                                                .filter(p -> p.getNameAsString().equals("value"))
-                                                .map(p -> stripQuotes(p.getValue().toString()))
-                                                .findFirst();
-                                    }
-                                    return Optional.empty();
-                                })
-                                .orElse(file.getFileName().toString().replace(".java", ""));
+                            String displayName = cu.findFirst(ClassOrInterfaceDeclaration.class)
+                                    .flatMap(c -> c.getAnnotationByName(DISPLAY_NAME))
+                                    .flatMap(a -> {
+                                        if (a.isSingleMemberAnnotationExpr()) {
+                                            return Optional.of(stripQuotes(a.asSingleMemberAnnotationExpr().getMemberValue().toString()));
+                                        } else if (a.isNormalAnnotationExpr()) {
+                                            return a.asNormalAnnotationExpr().getPairs().stream()
+                                                    .filter(p -> p.getNameAsString().equals(VALUE))
+                                                    .map(p -> stripQuotes(p.getValue().toString()))
+                                                    .findFirst();
+                                        }
+                                        return Optional.empty();
+                                    })
+                                    .orElse(file.getFileName().toString().replace(".java", ""));
 
-                        moduleIndex.append("- [")
-                                .append(displayName)
-                                .append("](")
-                                .append(markdownName)
-                                .append(")\n");
+                            moduleIndex.append("- [")
+                                    .append(displayName)
+                                    .append("](")
+                                    .append(markdownName)
+                                    .append(")\n");
 
-                    } catch (Exception ex) {
-                        getLog().warn("⚠️ Impossible de traiter " + file + " : " + ex.getMessage());
-                    }
-                });
+                        } catch (Exception ex) {
+                            getLog().warn("⚠️ Impossible de traiter " + file + " : " + ex.getMessage());
+                        }
+                    });
+        }
 
         Files.writeString(moduleOutput.toPath().resolve("index.md"), moduleIndex.toString());
     }
 
     private void processTestClass(ClassOrInterfaceDeclaration clazz, StringBuilder md, int level, CompilationUnit cu) {
         // Titre ou DisplayName
-        String classDisplay = getAnnotationValue(clazz, "DisplayName");
+        String classDisplay = getAnnotationValue(clazz, DISPLAY_NAME);
         if (classDisplay == null) {
             classDisplay = clazz.getNameAsString();
         }
@@ -146,8 +151,8 @@ public class TestDocMojo extends AbstractMojo {
         for (MethodDeclaration method : clazz.findAll(MethodDeclaration.class, m -> m.getParentNode().isPresent() && m.getParentNode().get() == clazz)) {
 
             // Test classique ou paramétré
-            if (method.isAnnotationPresent("Test") || method.isAnnotationPresent("ParameterizedTest")) {
-                String display = getAnnotationValue(method, "DisplayName");
+            if (method.isAnnotationPresent("Test") || method.isAnnotationPresent(PARAMETERIZED_TEST)) {
+                String display = getAnnotationValue(method, DISPLAY_NAME);
                 if (display == null) {
                     display = method.getNameAsString();
                 }
@@ -180,31 +185,19 @@ public class TestDocMojo extends AbstractMojo {
 
             // Cas le plus courant : @MethodSource("provideArguments")
             if (annotation.isSingleMemberAnnotationExpr()) {
-                Expression valueExpr = annotation.asSingleMemberAnnotationExpr().getMemberValue();
-                if (valueExpr.isStringLiteralExpr()) {
-                    methodName = valueExpr.asStringLiteralExpr().asString();
-                }
+                methodName = processMethodSourceSimpleMember(annotation, methodName);
             }
             // Cas plus rare : @MethodSource({"method1", "method2"})
             else if (annotation.isNormalAnnotationExpr()) {
                 Optional<Expression> valuesExpr = annotation.asNormalAnnotationExpr().getPairs().stream()
-                        .filter(p -> p.getNameAsString().equals("value"))
+                        .filter(p -> p.getNameAsString().equals(VALUE))
                         .map(MemberValuePair::getValue)
                         .findFirst();
 
                 if (valuesExpr.isPresent()) {
                     Expression valueExpr = valuesExpr.get();
                     if (valueExpr.isArrayInitializerExpr()) {
-                        // Si plusieurs méthodes sont mentionnées, on peut les traiter toutes
-                        for (Expression e : valueExpr.asArrayInitializerExpr().getValues()) {
-                            if (e.isStringLiteralExpr()) {
-                                String name = e.asStringLiteralExpr().asString();
-                                cu.findAll(MethodDeclaration.class).stream()
-                                        .filter(m -> m.getNameAsString().equals(name))
-                                        .findFirst()
-                                        .ifPresent(provider -> processMethodSource(provider, method, md));
-                            }
-                        }
+                        processMultipleMethodSource(method, cu, md, valueExpr);
                         return; // fin du traitement
                     } else if (valueExpr.isStringLiteralExpr()) {
                         methodName = valueExpr.asStringLiteralExpr().asString();
@@ -223,6 +216,27 @@ public class TestDocMojo extends AbstractMojo {
         });
     }
 
+    private void processMultipleMethodSource(MethodDeclaration method, CompilationUnit cu, StringBuilder md, Expression valueExpr) {
+        // Si plusieurs méthodes sont mentionnées, on peut les traiter toutes
+        for (Expression e : valueExpr.asArrayInitializerExpr().getValues()) {
+            if (e.isStringLiteralExpr()) {
+                String name = e.asStringLiteralExpr().asString();
+                cu.findAll(MethodDeclaration.class).stream()
+                        .filter(m -> m.getNameAsString().equals(name))
+                        .findFirst()
+                        .ifPresent(provider -> processMethodSource(provider, method, md));
+            }
+        }
+    }
+
+    private static String processMethodSourceSimpleMember(AnnotationExpr annotation, String methodName) {
+        Expression valueExpr = annotation.asSingleMemberAnnotationExpr().getMemberValue();
+        if (valueExpr.isStringLiteralExpr()) {
+            methodName = valueExpr.asStringLiteralExpr().asString();
+        }
+        return methodName;
+    }
+
     private String getAnnotationValue(NodeWithAnnotations<?> node, String annotationName) {
         return node.getAnnotationByName(annotationName)
                 .flatMap(a -> {
@@ -230,7 +244,7 @@ public class TestDocMojo extends AbstractMojo {
                         return Optional.of(stripQuotes(a.asSingleMemberAnnotationExpr().getMemberValue().toString()));
                     } else if (a.isNormalAnnotationExpr()) {
                         return a.asNormalAnnotationExpr().getPairs().stream()
-                                .filter(p -> p.getNameAsString().equals("value"))
+                                .filter(p -> p.getNameAsString().equals(VALUE))
                                 .map(p -> stripQuotes(p.getValue().toString()))
                                 .findFirst();
                     }
@@ -241,17 +255,7 @@ public class TestDocMojo extends AbstractMojo {
 
     private void processCsvSource(MethodDeclaration method, StringBuilder md) {
         // 1️⃣ Récupérer le pattern du nom depuis @ParameterizedTest(name = "...")
-        String pattern = method.getAnnotationByName("ParameterizedTest")
-                .flatMap(a -> {
-                    if (a.isNormalAnnotationExpr()) {
-                        return a.asNormalAnnotationExpr().getPairs().stream()
-                                .filter(p -> p.getNameAsString().equals("name"))
-                                .map(p -> stripQuotes(p.getValue().toString()))
-                                .findFirst();
-                    }
-                    return Optional.empty();
-                })
-                .orElse("Test with {0}");
+        String pattern = findSourcePattern(method);
 
         // 2️⃣ Récupérer l’annotation @CsvSource
         method.getAnnotationByName("CsvSource").ifPresent(csvSource -> {
@@ -259,41 +263,16 @@ public class TestDocMojo extends AbstractMojo {
 
             // --- Cas A : @CsvSource({"A,1", "B,2"})  => SingleMemberAnnotationExpr
             if (csvSource.isSingleMemberAnnotationExpr()) {
-                Expression valueExpr = csvSource.asSingleMemberAnnotationExpr().getMemberValue();
-
-                if (valueExpr.isArrayInitializerExpr()) {
-                    for (Expression element : valueExpr.asArrayInitializerExpr().getValues()) {
-                        if (element.isStringLiteralExpr()) {
-                            csvLines.add(element.asStringLiteralExpr().asString());
-                        } else {
-                            csvLines.add(element.toString());
-                        }
-                    }
-                } else if (valueExpr.isStringLiteralExpr()) {
-                    csvLines.add(valueExpr.asStringLiteralExpr().asString());
-                }
+                processSingleMemberCsvSource(csvSource.asSingleMemberAnnotationExpr().getMemberValue(), csvLines);
             }
 
             // --- Cas B : @CsvSource(value = {"A,1", "B,2"})  => NormalAnnotationExpr
             else if (csvSource.isNormalAnnotationExpr()) {
                 NormalAnnotationExpr nae = csvSource.asNormalAnnotationExpr();
                 nae.getPairs().stream()
-                        .filter(p -> p.getNameAsString().equals("value"))
+                        .filter(p -> p.getNameAsString().equals(VALUE))
                         .findFirst()
-                        .ifPresent(pair -> {
-                            Expression valueExpr = pair.getValue();
-                            if (valueExpr.isArrayInitializerExpr()) {
-                                for (Expression e : valueExpr.asArrayInitializerExpr().getValues()) {
-                                    if (e.isStringLiteralExpr()) {
-                                        csvLines.add(e.asStringLiteralExpr().asString());
-                                    } else {
-                                        csvLines.add(e.toString());
-                                    }
-                                }
-                            } else if (valueExpr.isStringLiteralExpr()) {
-                                csvLines.add(valueExpr.asStringLiteralExpr().asString());
-                            }
-                        });
+                        .ifPresent(pair -> processSingleMemberCsvSource(pair.getValue(), csvLines));
             }
 
             // --- 3️⃣ Génération du Markdown
@@ -308,9 +287,22 @@ public class TestDocMojo extends AbstractMojo {
         });
     }
 
-    private void processValueSource(MethodDeclaration method, StringBuilder md) {
-        // Récupérer le pattern du nom dans @ParameterizedTest(name = "...")
-        String pattern = method.getAnnotationByName("ParameterizedTest")
+    private static void processSingleMemberCsvSource(Expression csvSource, List<String> csvLines) {
+        if (csvSource.isArrayInitializerExpr()) {
+            for (Expression element : csvSource.asArrayInitializerExpr().getValues()) {
+                if (element.isStringLiteralExpr()) {
+                    csvLines.add(element.asStringLiteralExpr().asString());
+                } else {
+                    csvLines.add(element.toString());
+                }
+            }
+        } else if (csvSource.isStringLiteralExpr()) {
+            csvLines.add(csvSource.asStringLiteralExpr().asString());
+        }
+    }
+
+    private static String findSourcePattern(MethodDeclaration method) {
+        return method.getAnnotationByName(PARAMETERIZED_TEST)
                 .flatMap(a -> {
                     if (a.isNormalAnnotationExpr()) {
                         return a.asNormalAnnotationExpr().getPairs().stream()
@@ -320,7 +312,12 @@ public class TestDocMojo extends AbstractMojo {
                     }
                     return Optional.empty();
                 })
-                .orElse("Test with {0}");
+                .orElse(TEST_WITH_0);
+    }
+
+    private void processValueSource(MethodDeclaration method, StringBuilder md) {
+        // Récupérer le pattern du nom dans @ParameterizedTest(name = "...")
+        String pattern = findSourcePattern(method);
 
         // Récupérer l’annotation @ValueSource
         method.getAnnotationByName("ValueSource").ifPresent(vs -> {
@@ -330,17 +327,7 @@ public class TestDocMojo extends AbstractMojo {
 
                     // Cas typique : @ValueSource(strings = {"a", "b"})
                     if (valueExpr.isArrayInitializerExpr()) {
-                        for (Expression element : valueExpr.asArrayInitializerExpr().getValues()) {
-                            String value;
-                            if (element.isStringLiteralExpr()) {
-                                value = element.asStringLiteralExpr().asString();
-                            } else {
-                                value = element.toString();
-                            }
-
-                            String replaced = pattern.replace("{0}", value);
-                            md.append("  - ").append(replaced).append("\n");
-                        }
+                        processArrayValueSource(md, valueExpr, pattern);
                     }
 
                     // Cas : valeur unique @ValueSource(ints = 42)
@@ -354,19 +341,23 @@ public class TestDocMojo extends AbstractMojo {
         });
     }
 
+    private static void processArrayValueSource(StringBuilder md, Expression valueExpr, String pattern) {
+        for (Expression element : valueExpr.asArrayInitializerExpr().getValues()) {
+            String value;
+            if (element.isStringLiteralExpr()) {
+                value = element.asStringLiteralExpr().asString();
+            } else {
+                value = element.toString();
+            }
+
+            String replaced = pattern.replace("{0}", value);
+            md.append("  - ").append(replaced).append("\n");
+        }
+    }
+
     private void processEnumSource(MethodDeclaration method, StringBuilder md) {
         // 1️⃣ Récupérer le pattern du nom depuis @ParameterizedTest(name = "...")
-        String pattern = method.getAnnotationByName("ParameterizedTest")
-                .flatMap(a -> {
-                    if (a.isNormalAnnotationExpr()) {
-                        return a.asNormalAnnotationExpr().getPairs().stream()
-                                .filter(p -> p.getNameAsString().equals("name"))
-                                .map(p -> stripQuotes(p.getValue().toString()))
-                                .findFirst();
-                    }
-                    return Optional.empty();
-                })
-                .orElse("Test with {0}");
+        String pattern = findSourcePattern(method);
 
         // 2️⃣ Récupérer l’annotation @EnumSource (si présente)
         method.getAnnotationByName("EnumSource").ifPresent(enumSource -> {
@@ -375,36 +366,13 @@ public class TestDocMojo extends AbstractMojo {
 
             // --- Cas A : @EnumSource(MyEnum.class)
             if (enumSource.isSingleMemberAnnotationExpr()) {
-                Expression valueExpr = enumSource.asSingleMemberAnnotationExpr().getMemberValue();
-
-                if (valueExpr.isClassExpr()) {
-                    enumClassName = valueExpr.asClassExpr().getType().asString();
-                }
+                enumClassName = getSingleMemberEnumSource(enumSource, enumClassName);
             }
 
             // --- Cas B : @EnumSource(value = MyEnum.class, names = {"ENUM1", "ENUM2"})
             else if (enumSource.isNormalAnnotationExpr()) {
                 NormalAnnotationExpr nae = enumSource.asNormalAnnotationExpr();
-                for (MemberValuePair pair : nae.getPairs()) {
-                    String key = pair.getNameAsString();
-                    Expression valueExpr = pair.getValue();
-
-                    // Récupération de la classe de l'enum
-                    if (key.equals("value") && valueExpr.isClassExpr()) {
-                        enumClassName = valueExpr.asClassExpr().getType().asString();
-                    }
-
-                    // Récupération des noms spécifiques : names = {"ENUM1", "ENUM2"}
-                    if (key.equals("names") && valueExpr.isArrayInitializerExpr()) {
-                        for (Expression e : valueExpr.asArrayInitializerExpr().getValues()) {
-                            if (e.isStringLiteralExpr()) {
-                                enumNames.add(e.asStringLiteralExpr().asString());
-                            } else {
-                                enumNames.add(e.toString());
-                            }
-                        }
-                    }
-                }
+                enumClassName = getNormalAnnotationEnumSource(nae, enumClassName, enumNames);
             }
 
             // --- 3️⃣ Génération du Markdown
@@ -420,19 +388,41 @@ public class TestDocMojo extends AbstractMojo {
         });
     }
 
+    private static String getNormalAnnotationEnumSource(NormalAnnotationExpr nae, String enumClassName, List<String> enumNames) {
+        for (MemberValuePair pair : nae.getPairs()) {
+            String key = pair.getNameAsString();
+            Expression valueExpr = pair.getValue();
+
+            // Récupération de la classe de l'enum
+            if (key.equals(VALUE) && valueExpr.isClassExpr()) {
+                enumClassName = valueExpr.asClassExpr().getType().asString();
+            }
+
+            if (key.equals("names") && valueExpr.isArrayInitializerExpr()) {
+                for (Expression e : valueExpr.asArrayInitializerExpr().getValues()) {
+                    if (e.isStringLiteralExpr()) {
+                        enumNames.add(e.asStringLiteralExpr().asString());
+                    } else {
+                        enumNames.add(e.toString());
+                    }
+                }
+            }
+        }
+        return enumClassName;
+    }
+
+    private static String getSingleMemberEnumSource(AnnotationExpr enumSource, String enumClassName) {
+        Expression valueExpr = enumSource.asSingleMemberAnnotationExpr().getMemberValue();
+
+        if (valueExpr.isClassExpr()) {
+            enumClassName = valueExpr.asClassExpr().getType().asString();
+        }
+        return enumClassName;
+    }
+
     private void processMethodSource(MethodDeclaration provider, MethodDeclaration testMethod, StringBuilder md) {
         // Récupérer le template du nom dans @ParameterizedTest(name = "...")
-        String pattern = testMethod.getAnnotationByName("ParameterizedTest")
-                .flatMap(a -> {
-                    if (a.isNormalAnnotationExpr()) {
-                        return a.asNormalAnnotationExpr().getPairs().stream()
-                                .filter(p -> p.getNameAsString().equals("name"))
-                                .map(p -> stripQuotes(p.getValue().toString()))
-                                .findFirst();
-                    }
-                    return Optional.empty();
-                })
-                .orElse("Test with {0}"); // fallback par défaut
+        String pattern = findSourcePattern(testMethod); // fallback par défaut
 
         // Trouver tous les appels à arguments(...)
         provider.findAll(MethodCallExpr.class).stream()
@@ -442,21 +432,7 @@ public class TestDocMojo extends AbstractMojo {
 
                     for (Expression argExpr : argumentsCall.getArguments()) {
                         // Cas Named.of("Label", "value")
-                        if (argExpr.isMethodCallExpr()) {
-                            MethodCallExpr mce = argExpr.asMethodCallExpr();
-                            if (mce.getScope().isPresent()
-                                    && mce.getScope().get().toString().equals("Named")
-                                    && mce.getNameAsString().equals("of")) {
-                                // Utiliser le label (arg[0])
-                                Expression labelExpr = mce.getArgument(0);
-                                if (labelExpr.isStringLiteralExpr()) {
-                                    argValues.add(labelExpr.asStringLiteralExpr().asString());
-                                } else {
-                                    argValues.add(labelExpr.toString());
-                                }
-                                continue;
-                            }
-                        }
+                        if (processNameMethodSource(argExpr, argValues)) continue;
 
                         // Cas simple : "value1"
                         if (argExpr.isStringLiteralExpr()) {
@@ -476,6 +452,25 @@ public class TestDocMojo extends AbstractMojo {
                 });
     }
 
+    private static boolean processNameMethodSource(Expression argExpr, List<String> argValues) {
+        if (argExpr.isMethodCallExpr()) {
+            MethodCallExpr mce = argExpr.asMethodCallExpr();
+            if (mce.getScope().map(Objects::toString).orElse("None").equals("Named")
+                    && mce.getNameAsString().equals("of")) {
+                // Utiliser le label (arg[0])
+                Expression labelExpr = mce.getArgument(0);
+                if (labelExpr.isStringLiteralExpr()) {
+                    argValues.add(labelExpr.asStringLiteralExpr().asString());
+                } else {
+                    argValues.add(labelExpr.toString());
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("java:S5850")
     private static String stripQuotes(String s) {
         return s.replaceAll("^\"|\"$", "");
     }

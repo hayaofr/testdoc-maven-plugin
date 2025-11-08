@@ -5,7 +5,7 @@
 
   <mojos>
     <mojo>
-      <goal>generate-doc</goal>
+      <goal>generate-testdoc</goal>
       <implementation>gca.caps.doc.maven.plugin.TestDocMojo</implementation>
         <parameters>
             <parameter>
